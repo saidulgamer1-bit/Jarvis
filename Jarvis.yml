@@ -1,0 +1,1250 @@
+# JARVIS: one-file APK builder.
+# HOW TO USE: put this ONE file in a GitHub repo at  .github/workflows/jarvis-apk-build.yml
+# then open the Actions tab, pick "Build JARVIS APK" and press "Run workflow".
+# When it finishes, download the "jarvis-apk" artifact (contains app-debug.apk).
+# The "jarvis-backend" artifact holds the optional secure server (server.mjs).
+name: Build JARVIS APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      backend_url:
+        description: 'Your JARVIS backend address, like https://jarvis-backend.onrender.com (leave empty for no login)'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Write all project files
+        shell: bash
+        run: |
+          #!/bin/bash
+          set -e
+          cat > package.json <<'JARVIS_FILE_END_PACKAGE_JSON'
+          {
+            "name": "jarvis-assistant",
+            "version": "1.0.0",
+            "private": true,
+            "description": "JARVIS personal AI assistant: Android APK (Capacitor) + optional secure backend",
+            "engines": { "node": ">=18" },
+            "scripts": {
+              "start": "node server.mjs"
+            },
+            "dependencies": {
+              "@capacitor/android": "^6.2.0",
+              "@capacitor/core": "^6.2.0",
+              "@capacitor/local-notifications": "^6.1.0",
+              "@capacitor-community/speech-recognition": "^6.0.1"
+            },
+            "devDependencies": {
+              "@capacitor/cli": "^6.2.0"
+            }
+          }
+          JARVIS_FILE_END_PACKAGE_JSON
+          cat > capacitor.config.json <<'JARVIS_FILE_END_CAPACITOR_CONFIG_JSON'
+          {
+            "appId": "com.jarvis.assistant",
+            "appName": "JARVIS",
+            "webDir": "www",
+            "backgroundColor": "#000000",
+            "server": {
+              "androidScheme": "https"
+            },
+            "android": {
+              "allowMixedContent": false
+            }
+          }
+          JARVIS_FILE_END_CAPACITOR_CONFIG_JSON
+          cat > patch-android.mjs <<'JARVIS_FILE_END_PATCH_ANDROID_MJS'
+          // Adds the permissions JARVIS needs to the generated Android project. Safe to run more than once.
+          import fs from 'node:fs';
+
+          const file = process.argv[2] || 'android/app/src/main/AndroidManifest.xml';
+          if (!fs.existsSync(file)) { console.error('Manifest not found: ' + file + '. Run "npx cap add android" first.'); process.exit(1); }
+          let x = fs.readFileSync(file, 'utf8');
+
+          const perms = [
+            'android.permission.INTERNET', 'android.permission.RECORD_AUDIO', 'android.permission.MODIFY_AUDIO_SETTINGS',
+            'android.permission.CAMERA', 'android.permission.VIBRATE', 'android.permission.WAKE_LOCK',
+            'android.permission.ACCESS_COARSE_LOCATION', 'android.permission.ACCESS_FINE_LOCATION',
+            'android.permission.POST_NOTIFICATIONS', 'android.permission.SCHEDULE_EXACT_ALARM', 'android.permission.ACCESS_NETWORK_STATE'
+          ];
+          let add = '';
+          for (const p of perms) if (!x.includes('"' + p + '"')) add += '    <uses-permission android:name="' + p + '" />\n';
+          if (!x.includes('android.hardware.camera')) add += '    <uses-feature android:name="android.hardware.camera" android:required="false" />\n';
+          if (!x.includes('android.speech.RecognitionService')) add += '    <queries>\n        <intent><action android:name="android.speech.RecognitionService" /></intent>\n    </queries>\n';
+          if (add) x = x.replace(/(\s*)<application/, '\n' + add + '$1<application');
+
+          // Do not let Android copy app data (memories, settings) into cloud backups.
+          x = x.replace('android:allowBackup="true"', 'android:allowBackup="false"');
+          fs.writeFileSync(file, x);
+          console.log('Manifest patched: ' + file);
+          JARVIS_FILE_END_PATCH_ANDROID_MJS
+          cat > server.mjs <<'JARVIS_FILE_END_SERVER_MJS'
+          // JARVIS backend v2 (Node 18+, zero dependencies).
+          // Hides the OpenRouter key, signs users in (email/password + Google), auto-switches free models, serves the admin panel.
+          import http from 'node:http';
+          import crypto from 'node:crypto';
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { Readable } from 'node:stream';
+          import { pathToFileURL } from 'node:url';
+          import { promisify } from 'node:util';
+
+          const scrypt = promisify(crypto.scrypt);
+          const POLICY_VERSION = '1.0';
+          class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
+          const sha = v => crypto.createHash('sha256').update(String(v)).digest();
+          const shaHex = v => sha(v).toString('hex');
+          const safeEq = (a, b) => { const x = sha(a), y = sha(b); return crypto.timingSafeEqual(x, y); };
+          const now = () => Date.now();
+          const b64u = v => Buffer.from(v).toString('base64url');
+          const MODEL_RE = /^[A-Za-z0-9_.\-:\/~]{1,100}$/;
+          const ROLES = new Set(['system', 'user', 'assistant']);
+          const PLUGINS = new Set(['web', 'response-healing']);
+          const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/;
+
+          export function loadConfig(env) {
+            const cfg = {
+              key: env.OPENROUTER_API_KEY || '',
+              jwtSecret: env.JWT_SECRET || '',
+              adminPassword: env.ADMIN_PASSWORD || '',
+              googleIds: (env.GOOGLE_CLIENT_ID || '').split(',').map(s => s.trim()).filter(Boolean),
+              upstream: (env.UPSTREAM_URL || 'https://openrouter.ai/api/v1').replace(/\/+$/, ''),
+              origins: (env.ALLOWED_ORIGINS || 'https://localhost,http://localhost,capacitor://localhost').split(',').map(s => s.trim()).filter(Boolean),
+              models: (env.FREE_MODELS || '').split(',').map(s => s.trim()).filter(Boolean),
+              maxTokens: Number(env.MAX_TOKENS_CAP || 1500),
+              ratePerMin: Number(env.RATE_LIMIT_PER_MIN || 120),
+              chatPerMin: Number(env.CHAT_PER_MIN || 20),
+              maxBody: Number(env.MAX_BODY_BYTES || 6 * 1024 * 1024),
+              firstByteMs: Number(env.FIRST_BYTE_MS || 12000),
+              dataDir: env.DATA_DIR || './data',
+              redis: { url: env.UPSTASH_REDIS_REST_URL || '', token: env.UPSTASH_REDIS_REST_TOKEN || '' },
+              logContent: env.LOG_CONTENT === '1',
+              openRegistration: env.REGISTRATION_OPEN !== '0',
+              supportEmail: env.SUPPORT_EMAIL || 'support@example.com',
+              ttsKey: env.ELEVENLABS_API_KEY || '', ttsVoice: env.ELEVENLABS_VOICE_ID || '',
+              trustProxy: env.TRUST_PROXY === '1', quiet: env.QUIET === '1'
+            };
+            if (!cfg.key) throw new Error('OPENROUTER_API_KEY is not set');
+            if (cfg.jwtSecret.length < 32) throw new Error('JWT_SECRET must be at least 32 characters (try: openssl rand -hex 32)');
+            if (cfg.adminPassword.length < 12) throw new Error('ADMIN_PASSWORD must be at least 12 characters');
+            return cfg;
+          }
+
+          /* ---------------- tiny JSON database: local file, or Upstash Redis (free) so data survives restarts ---------------- */
+          function openDb(dir, remote) {
+            let d = { users: {}, refresh: {}, events: [] };
+            const file = path.join(dir, 'jarvis-db.json');
+            const rurl = remote && remote.url ? remote.url.replace(/\/+$/, '') : '', rh = { authorization: 'Bearer ' + (remote && remote.token || '') };
+            let ready = Promise.resolve();
+            if (rurl) {
+              ready = (async () => {
+                const r = await fetch(rurl + '/get/jarvis-db', { headers: rh, signal: AbortSignal.timeout(10000) });
+                const j = await r.json(); if (!r.ok) throw new Error('Upstash read failed');
+                if (j.result) Object.assign(d, JSON.parse(j.result));
+              })();
+            } else {
+              fs.mkdirSync(dir, { recursive: true });
+              try { Object.assign(d, JSON.parse(fs.readFileSync(file, 'utf8'))); } catch (e) {}
+            }
+            let t = null, busy = false, again = false;
+            const flush = async () => {
+              t = null;
+              if (busy) { again = true; return; }
+              busy = true;
+              try {
+                if (rurl) { const r = await fetch(rurl + '/set/jarvis-db', { method: 'POST', headers: rh, body: JSON.stringify(d), signal: AbortSignal.timeout(15000) }); if (!r.ok) throw new Error('status ' + r.status); }
+                else { const tmp = file + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(d), { mode: 0o600 }); fs.renameSync(tmp, file); }
+              } catch (e) { console.error('db write failed:', e.message); }
+              busy = false; if (again) { again = false; save(); }
+            };
+            const save = () => { if (!t) { t = setTimeout(flush, rurl ? 2500 : 400); t.unref(); } };
+            return { d, save, flush, ready, remote: !!rurl };
+          }
+
+          /* ---------------- JWT (HS256) ---------------- */
+          function signJwt(payload, secret, ttlSec) {
+            const iat = Math.floor(now() / 1000);
+            const h = b64u(JSON.stringify({ alg: 'HS256', typ: 'JWT' })), p = b64u(JSON.stringify({ ...payload, iat, exp: iat + ttlSec }));
+            return h + '.' + p + '.' + crypto.createHmac('sha256', secret).update(h + '.' + p).digest('base64url');
+          }
+          function verifyJwt(tok, secret) {
+            const parts = String(tok || '').split('.'); if (parts.length !== 3) return null;
+            const good = crypto.createHmac('sha256', secret).update(parts[0] + '.' + parts[1]).digest();
+            let got; try { got = Buffer.from(parts[2], 'base64url'); } catch (e) { return null; }
+            if (got.length !== good.length || !crypto.timingSafeEqual(got, good)) return null;
+            try { const p = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')); return p.exp > Math.floor(now() / 1000) ? p : null; } catch (e) { return null; }
+          }
+
+          /* ---------------- passwords ---------------- */
+          async function hashPw(pw) { const salt = crypto.randomBytes(16); const h = await scrypt(pw, salt, 64, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }); return 's1$' + salt.toString('base64') + '$' + h.toString('base64'); }
+          async function checkPw(pw, stored) {
+            const [v, s, h] = String(stored || '').split('$'); if (v !== 's1' || !s || !h) return false;
+            const got = await scrypt(pw, Buffer.from(s, 'base64'), 64, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }), want = Buffer.from(h, 'base64');
+            return got.length === want.length && crypto.timingSafeEqual(got, want);
+          }
+
+          /* ---------------- privacy policy + admin page ---------------- */
+          function privacyHtml(cfg) {
+            return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>JARVIS Privacy Policy</title>
+          <style>body{font:16px/1.6 system-ui,sans-serif;max-width:760px;margin:0 auto;padding:20px;background:#02090d;color:#cdf6ff}h1,h2{color:#00e5ff}a{color:#00e5ff}</style></head><body>
+          <h1>JARVIS Privacy Policy</h1><p>Version ${POLICY_VERSION}. Contact: ${cfg.supportEmail.replace(/[<>&"]/g, '')}</p>
+          <h2>What we collect</h2><ul><li>Account: email, name, sign-in method, time of sign-up and last use.</li>
+          <li>Usage records: which features run (for example "phone_call", "volume"), which AI model answered, time, and approximate IP. ${cfg.logContent ? 'The first 200 characters of your commands are also stored.' : 'The text of your commands is not stored on our server.'}</li>
+          <li>Your memories, contacts, notes and settings stay on your phone.</li></ul>
+          <h2>What is sent to AI providers</h2><p>Your command, recent chat, and the memories and contacts that Jarvis needs are sent through our server to OpenRouter and the free AI model it chooses. Free models may keep prompts. Do not tell Jarvis passwords, card numbers or other secrets.</p>
+          <h2>Phone permissions and why</h2><ul><li>Microphone: to hear your voice commands, including in the background while the listening notification is showing.</li>
+          <li>Contacts, Phone, SMS: to call, answer calls and send messages only when you ask.</li>
+          <li>Accessibility: to tap, scroll and press back or home in other apps when you ask. Jarvis does not read or store screen content.</li>
+          <li>Display over other apps: for the floating orb. Notifications: for the listening notice and reminders. Camera and location: only for features you ask for.</li>
+          <li>Fingerprint or face: your phone checks it. Jarvis never receives your fingerprint or face data.</li></ul>
+          <h2>Your controls</h2><p>You can sign out at any time, turn any permission off in Android Settings, and delete your account and server records inside the app (Settings, Delete account).</p>
+          <h2>Security</h2><p>Passwords are stored hashed. Sessions use short-lived tokens. The AI key never reaches your phone. No system is perfectly safe; report problems to the contact above.</p>
+          <h2>\u0939\u093f\u0902\u0926\u0940 \u0938\u093e\u0930\u093e\u0902\u0936</h2><p>\u0939\u092e \u0906\u092a\u0915\u093e \u0908\u092e\u0947\u0932, \u0928\u093e\u092e \u0914\u0930 \u0909\u092a\u092f\u094b\u0917 \u0915\u093e \u0930\u093f\u0915\u0949\u0930\u094d\u0921 \u0930\u0916\u0924\u0947 \u0939\u0948\u0902\u0964 \u0906\u092a\u0915\u0940 \u092f\u093e\u0926\u0947\u0902 \u0914\u0930 \u0915\u0949\u0928\u094d\u091f\u0948\u0915\u094d\u091f \u092b\u094b\u0928 \u092a\u0930 \u0930\u0939\u0924\u0947 \u0939\u0948\u0902\u0964 \u0906\u092a \u0915\u092d\u0940 \u092d\u0940 \u0932\u0949\u0917\u0906\u0909\u091f \u092f\u093e \u0905\u0915\u093e\u0909\u0902\u091f \u0921\u093f\u0932\u0940\u091f \u0915\u0930 \u0938\u0915\u0924\u0947 \u0939\u0948\u0902\u0964</p>
+          </body></html>`;
+          }
+
+          const ADMIN_JS = `
+          const $=s=>document.querySelector(s);let T=sessionStorage.getItem('at')||'';
+          const api=async(p,o={})=>{const r=await fetch(p,{...o,headers:{'content-type':'application/json',authorization:'Bearer '+T}});if(r.status===401){T='';sessionStorage.removeItem('at');show();throw new Error('auth')}const j=await r.json();if(!r.ok)throw new Error((j.error&&j.error.message)||r.status);return j};
+          const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
+          const ago=t=>{if(!t)return'-';const s=Math.round((Date.now()-t)/1000);return s<60?s+'s':s<3600?Math.round(s/60)+'m':s<86400?Math.round(s/3600)+'h':Math.round(s/86400)+'d'};
+          function show(){$('#login').hidden=!!T;$('#main').hidden=!T}
+          $('#go').onclick=async()=>{try{const r=await fetch('/admin/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:$('#pw').value})});const j=await r.json();if(!r.ok)throw new Error((j.error&&j.error.message)||'failed');T=j.token;sessionStorage.setItem('at',T);$('#pw').value='';show();load()}catch(e){$('#err').textContent=e.message}};
+          $('#out').onclick=()=>{T='';sessionStorage.removeItem('at');show()};
+          function table(box,head,rows){box.textContent='';const t=el('table');const h=el('tr');head.forEach(x=>h.appendChild(el('th',null,x)));t.appendChild(h);rows.forEach(r=>{const tr=el('tr');r.forEach(c=>{const td=el('td');if(c instanceof Node)td.appendChild(c);else td.textContent=c==null?'':c;tr.appendChild(td)});t.appendChild(tr)});box.appendChild(t)}
+          async function act(id,a){if(a==='delete'&&!confirm('Delete this user and all records?'))return;await api('/admin/api/users/'+id+'/'+a,{method:'POST',body:'{}'});load()}
+          async function load(){if(!T)return;try{const o=await api('/admin/api/overview');const c=$('#cards');c.textContent='';[['Users',o.users],['Active 24h',o.active24h],['Chats 24h',o.chats24h],['Banned',o.banned],['Errors 24h',o.errors24h]].forEach(([k,v])=>{const d=el('div','card');d.appendChild(el('b',null,v));d.appendChild(el('span',null,k));c.appendChild(d)});
+          table($('#models'),['Model','Speed ms','Fails','Status'],o.models.map(m=>[m.id,m.ms,m.fails,m.cooling?'cooling':'ok']));
+          const u=await api('/admin/api/users');table($('#users'),['Email','Name','Via','Chats','Last seen','State',''],u.users.map(x=>{const b=el('span');[[x.banned?'unban':'ban',x.banned?'Unban':'Ban'],['revoke','Sign out'],['delete','Delete']].forEach(([a,l])=>{const k=el('button','sm',l);k.onclick=()=>act(x.id,a);b.appendChild(k)});return[x.email,x.name,x.provider,x.chats,ago(x.lastSeen),x.banned?'BANNED':'ok',b]}));
+          const e=await api('/admin/api/events?limit=120');table($('#events'),['When','User','Event','Detail'],e.events.map(x=>[ago(x.t),x.email||'-',x.type,x.detail||'']))}catch(e){}}
+          show();load();setInterval(load,6000);`;
+          const ADMIN_CSS = `body{margin:0;font:14px system-ui,sans-serif;background:#02090d;color:#cdf6ff}main{max-width:1000px;margin:0 auto;padding:14px}h1,h2{color:#00e5ff;font-weight:600}input,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #0a6a78;background:#06222a;color:#cdf6ff}button{cursor:pointer;background:#08414d}button.sm{padding:4px 8px;margin-right:4px;font-size:12px}#cards{display:flex;gap:10px;flex-wrap:wrap}.card{flex:1;min-width:120px;background:#06222a;border:1px solid #0a6a78;border-radius:10px;padding:10px}.card b{display:block;font-size:26px;color:#00e5ff}.box{overflow-x:auto}table{border-collapse:collapse;width:100%;margin-bottom:18px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #0a3a44;white-space:nowrap}th{color:#00e5ff}#err{color:#ff5a5a}`;
+          function adminHtml() {
+            const h = crypto.createHash('sha256').update(ADMIN_JS).digest('base64');
+            const body = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>JARVIS Admin</title><meta name="robots" content="noindex"><style>${ADMIN_CSS}</style></head><body><main>
+          <div id="login" hidden><h1>JARVIS Admin</h1><p><input id="pw" type="password" placeholder="Admin password" autocomplete="current-password"> <button id="go">Enter</button></p><p id="err"></p></div>
+          <div id="main" hidden><h1>JARVIS Admin <button id="out" class="sm">Sign out</button></h1><div id="cards"></div>
+          <h2>AI models</h2><div class="box" id="models"></div><h2>Users</h2><div class="box" id="users"></div><h2>Live activity</h2><div class="box" id="events"></div></div>
+          </main><script>${ADMIN_JS}</script></body></html>`;
+            return { body, csp: `default-src 'none'; script-src 'sha256-${h}'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` };
+          }
+
+          function readBody(req, max) {
+            return new Promise((resolve, reject) => {
+              const chunks = []; let n = 0;
+              req.on('data', c => { n += c.length; if (n > max) { reject(new HttpError(413, 'Request too large')); req.destroy(); } else chunks.push(c); });
+              req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+              req.on('error', reject);
+            });
+          }
+          const modelOk = m => typeof m === 'string' && MODEL_RE.test(m);
+
+          export function sanitize(b, cfg) {
+            if (!b || typeof b !== 'object' || Array.isArray(b)) throw new HttpError(400, 'Body must be a JSON object');
+            if (!Array.isArray(b.messages) || b.messages.length < 1 || b.messages.length > 100) throw new HttpError(400, 'messages must have 1 to 100 items');
+            for (const m of b.messages) {
+              if (!m || typeof m !== 'object' || !ROLES.has(m.role)) throw new HttpError(400, 'Invalid message role');
+              if (typeof m.content !== 'string' && !Array.isArray(m.content)) throw new HttpError(400, 'Invalid message content');
+            }
+            const out = { messages: b.messages };
+            const t = Number(b.temperature); if (b.temperature != null && isFinite(t)) out.temperature = Math.min(2, Math.max(0, t));
+            const mt = Number(b.max_tokens); out.max_tokens = Math.min(cfg.maxTokens, isFinite(mt) && mt > 0 ? Math.floor(mt) : 1024);
+            if (b.response_format && b.response_format.type === 'json_object') out.response_format = { type: 'json_object' };
+            if (Array.isArray(b.plugins)) { const pl = b.plugins.filter(p => p && PLUGINS.has(p.id)).slice(0, 2).map(p => ({ id: p.id })); if (pl.length) out.plugins = pl; }
+            return out;
+          }
+
+          export function createServer(env = process.env) {
+            const cfg = loadConfig(env);
+            const db = openDb(cfg.dataDir, cfg.redis), D = db.d, EVMAX = db.remote ? 1200 : 4000;
+            const admin = adminHtml();
+            const hits = new Map(), tight = new Map();
+            const limited = (map, key, limit, windowMs = 60000) => { const t = now(), arr = (map.get(key) || []).filter(x => t - x < windowMs); arr.push(t); map.set(key, arr); return arr.length > limit; };
+            const sweep = setInterval(() => { const t = now(); for (const m of [hits, tight]) for (const [k, v] of m) if (!v.some(x => t - x < 600000)) m.delete(k); }, 60000); sweep.unref();
+            const byEmail = e => Object.values(D.users).find(u => u.email === e);
+            const ev = (type, uid, detail) => { D.events.push({ t: now(), uid: uid || null, type, detail: String(detail || '').slice(0, 220) }); if (D.events.length > EVMAX) D.events.splice(0, D.events.length - EVMAX); db.save(); };
+            const pub = u => ({ id: u.id, email: u.email, name: u.name, provider: u.provider });
+
+            /* ----- sessions ----- */
+            function issue(u, req) {
+              const access = signJwt({ sub: u.id, tv: u.tv || 0 }, cfg.jwtSecret, 900);
+              const refresh = crypto.randomBytes(32).toString('base64url');
+              D.refresh[shaHex(refresh)] = { uid: u.id, exp: now() + 90 * 864e5, at: now() };
+              const mine = Object.entries(D.refresh).filter(([, v]) => v.uid === u.id).sort((a, b) => a[1].at - b[1].at);
+              while (mine.length > 8) delete D.refresh[mine.shift()[0]];
+              u.lastSeen = now(); db.save();
+              return { access, refresh, user: pub(u) };
+            }
+            function authUser(req) {
+              const m = /^Bearer (.+)$/.exec(req.headers.authorization || ''); const p = m && verifyJwt(m[1], cfg.jwtSecret);
+              const u = p && p.sub && D.users[p.sub];
+              if (!u || p.adm || (u.tv || 0) !== p.tv) throw new HttpError(401, 'Session expired');
+              if (u.banned) throw new HttpError(403, 'This account is blocked');
+              u.lastSeen = now(); return u;
+            }
+            function authAdmin(req) {
+              const m = /^Bearer (.+)$/.exec(req.headers.authorization || ''); const p = m && verifyJwt(m[1], cfg.jwtSecret);
+              if (!p || p.adm !== 1) throw new HttpError(401, 'Admin sign-in required'); return p;
+            }
+            const needConsent = b => { if (b.consent !== true) throw new HttpError(400, 'You must accept the Privacy Policy'); };
+            function createUser(email, name, provider, passHash) {
+              const u = { id: crypto.randomUUID(), email, name: String(name || email.split('@')[0]).slice(0, 60), provider, passHash: passHash || null, banned: false, tv: 0, chats: 0, createdAt: now(), lastSeen: now(), consent: { v: POLICY_VERSION, at: now() } };
+              D.users[u.id] = u; db.save(); return u;
+            }
+
+            /* ----- model health + free model discovery ----- */
+            const health = new Map(); let freeCache = { at: 0, ids: [] };
+            const hs = id => { let h = health.get(id); if (!h) { h = { ms: 0, fails: 0, cool: 0 }; health.set(id, h); } return h; };
+            const good = (id, ms) => { const h = hs(id); h.ms = h.ms ? Math.round(h.ms * 0.7 + ms * 0.3) : ms; h.fails = 0; h.cool = 0; };
+            const bad = id => { const h = hs(id); h.fails++; if (h.fails >= 2) h.cool = now() + Math.min(30, 2 ** h.fails) * 60000; };
+            async function freeModels() {
+              if (cfg.models.length) return cfg.models;
+              if (now() - freeCache.at < 3600000 && freeCache.ids.length) return freeCache.ids;
+              try {
+                const r = await fetch(cfg.upstream + '/models', { signal: AbortSignal.timeout(8000) }); const j = await r.json();
+                const ids = (j.data || []).filter(m => /:free$/.test(m.id) && Number(m.pricing && m.pricing.prompt) === 0 && Number(m.pricing && m.pricing.completion) === 0 &&
+                  ((m.architecture && m.architecture.output_modalities) || ['text']).join() === 'text' && (m.context_length || 0) >= 8000 && !/embed|guard|moderation|audio|image/i.test(m.id))
+                  .sort((a, b) => (b.context_length || 0) - (a.context_length || 0)).slice(0, 10).map(m => m.id);
+                freeCache = { at: now(), ids: ['openrouter/free'].concat(ids) };
+              } catch (e) { if (!freeCache.ids.length) freeCache = { at: now() - 3300000, ids: ['openrouter/free'] }; }
+              return freeCache.ids;
+            }
+            const rank = ids => ids.slice().sort((a, b) => { const x = hs(a), y = hs(b), cx = x.cool > now() ? 1 : 0, cy = y.cool > now() ? 1 : 0; return cx - cy || (x.ms || 1800) - (y.ms || 1800); });
+
+            async function tryModel(model, body, res) {
+              const ctrl = new AbortController(), kill = () => ctrl.abort(); res.once('close', kill);
+              const timer = setTimeout(kill, cfg.firstByteMs), t0 = now();
+              try {
+                const up = await fetch(cfg.upstream + '/chat/completions', { method: 'POST', signal: ctrl.signal,
+                  headers: { authorization: 'Bearer ' + cfg.key, 'content-type': 'application/json', 'x-title': 'JARVIS' }, body: JSON.stringify({ ...body, model, stream: true }) });
+                if (!up.ok) throw new Error('status ' + up.status);
+                const reader = up.body.getReader(), dec = new TextDecoder(), chunks = []; let buf = '';
+                for (;;) {
+                  const r = await reader.read(); if (r.done) throw new Error('empty');
+                  chunks.push(r.value); buf += dec.decode(r.value, { stream: true });
+                  if (/"error"\s*:\s*\{/.test(buf) || /"finish_reason"\s*:\s*"error"/.test(buf)) throw new Error('stream error');
+                  if (/"content"\s*:\s*"[^"]/.test(buf) || /"(reasoning|tool_calls)"/.test(buf)) break;
+                  if (buf.length > 60000) break;
+                }
+                clearTimeout(timer); good(model, now() - t0);
+                return { reader, chunks, ctrl };
+              } catch (e) { clearTimeout(timer); res.off('close', kill); if (!res.destroyed) bad(model); throw e; }
+            }
+
+            const server = http.createServer(async (req, res) => {
+              const t0 = now();
+              try { await db.ready; } catch (e) { res.writeHead(503, { 'content-type': 'application/json' }); return res.end('{"error":{"message":"Starting up, try again"}}'); }
+              const ip = (cfg.trustProxy && String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress || '?';
+              const origin = req.headers.origin;
+              const send = (status, obj) => { if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
+              res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Cache-Control', 'no-store'); res.setHeader('Referrer-Policy', 'no-referrer'); res.setHeader('X-Frame-Options', 'DENY');
+              res.setHeader('Strict-Transport-Security', 'max-age=31536000'); res.setHeader('Content-Security-Policy', "default-src 'none'");
+              res.on('finish', () => { if (!cfg.quiet) console.log(new Date().toISOString(), req.method, (req.url || '').split('?')[0], res.statusCode, now() - t0 + 'ms'); });
+              try {
+                const url = new URL(req.url || '/', 'http://x'), p = url.pathname;
+                if (origin) {
+                  if (!cfg.origins.includes('*') && !cfg.origins.includes(origin)) throw new HttpError(403, 'Origin not allowed');
+                  res.setHeader('Access-Control-Allow-Origin', origin); res.setHeader('Vary', 'Origin');
+                }
+                if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Methods': 'POST, GET, OPTIONS', 'Access-Control-Allow-Headers': 'content-type, authorization', 'Access-Control-Max-Age': '600' }); return res.end(); }
+                if (limited(hits, ip, cfg.ratePerMin)) throw new HttpError(429, 'Too many requests. Slow down.');
+                const json = async () => { if (!String(req.headers['content-type'] || '').includes('application/json')) throw new HttpError(415, 'Send application/json'); try { return JSON.parse(await readBody(req, cfg.maxBody)); } catch (e) { if (e instanceof HttpError) throw e; throw new HttpError(400, 'Invalid JSON'); } };
+                const html = (body, csp) => { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp || "default-src 'none'; style-src 'unsafe-inline'" }); res.end(body); };
+
+                if (req.method === 'GET') {
+                  if (p === '/health') return send(200, { ok: true });
+                  if (p === '/privacy') return html(privacyHtml(cfg));
+                  if (p === '/admin') return html(admin.body, admin.csp);
+                  if (p === '/config') return send(200, { policyVersion: POLICY_VERSION, googleClientId: cfg.googleIds[0] || '', tts: !!(cfg.ttsKey && cfg.ttsVoice), registration: cfg.openRegistration });
+                  if (p === '/me') { const u = authUser(req); return send(200, { user: pub(u) }); }
+                  if (p === '/admin/api/overview') {
+                    authAdmin(req); const day = now() - 864e5, us = Object.values(D.users), evs = D.events.filter(e => e.t > day);
+                    return send(200, { users: us.length, banned: us.filter(u => u.banned).length, active24h: us.filter(u => u.lastSeen > day).length, chats24h: evs.filter(e => e.type === 'chat').length, errors24h: evs.filter(e => e.type === 'error').length,
+                      models: [...health].map(([id, h]) => ({ id, ms: h.ms, fails: h.fails, cooling: h.cool > now() })) });
+                  }
+                  if (p === '/admin/api/users') { authAdmin(req); return send(200, { users: Object.values(D.users).sort((a, b) => b.lastSeen - a.lastSeen).map(u => ({ id: u.id, email: u.email, name: u.name, provider: u.provider, chats: u.chats || 0, lastSeen: u.lastSeen, banned: !!u.banned, createdAt: u.createdAt })) }); }
+                  if (p === '/admin/api/events') {
+                    authAdmin(req); const lim = Math.min(500, Number(url.searchParams.get('limit')) || 100);
+                    return send(200, { events: D.events.slice(-lim).reverse().map(e => ({ t: e.t, type: e.type, detail: e.detail, email: e.uid && D.users[e.uid] ? D.users[e.uid].email : '' })) });
+                  }
+                  throw new HttpError(404, 'Not found');
+                }
+                if (req.method !== 'POST') throw new HttpError(405, 'Method not allowed');
+
+                /* ---- auth ---- */
+                if (p === '/auth/register') {
+                  if (!cfg.openRegistration) throw new HttpError(403, 'Sign-ups are closed');
+                  if (limited(tight, 'reg|' + ip, 6, 600000)) throw new HttpError(429, 'Too many attempts. Try later.');
+                  const b = await json(); needConsent(b);
+                  const email = String(b.email || '').trim().toLowerCase(), pw = String(b.password || '');
+                  if (!EMAIL_RE.test(email)) throw new HttpError(400, 'Enter a valid email');
+                  if (pw.length < 8 || pw.length > 200) throw new HttpError(400, 'Password must be 8 to 200 characters');
+                  if (byEmail(email)) throw new HttpError(409, 'This email is already registered. Sign in instead.');
+                  const u = createUser(email, b.name, 'password', await hashPw(pw)); ev('register', u.id, 'password');
+                  return send(200, issue(u, req));
+                }
+                if (p === '/auth/login') {
+                  const b = await json(), email = String(b.email || '').trim().toLowerCase(), pw = String(b.password || '');
+                  if (limited(tight, 'login|' + ip + '|' + email, 6, 600000)) throw new HttpError(429, 'Too many attempts. Try again in a few minutes.');
+                  const u = byEmail(email); const ok = u && u.passHash ? await checkPw(pw, u.passHash) : (await checkPw(pw, 's1$AAAAAAAAAAAAAAAAAAAAAA==$AAAA'), false);
+                  if (!ok) { ev('error', u && u.id, 'bad password'); throw new HttpError(401, 'Wrong email or password'); }
+                  if (u.banned) throw new HttpError(403, 'This account is blocked');
+                  ev('login', u.id, 'password'); return send(200, issue(u, req));
+                }
+                if (p === '/auth/google') {
+                  if (!cfg.googleIds.length) throw new HttpError(501, 'Google sign-in is not set up');
+                  if (limited(tight, 'goog|' + ip, 20, 600000)) throw new HttpError(429, 'Too many attempts. Try later.');
+                  const b = await json(); needConsent(b);
+                  let info; try { const r = await fetch('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(String(b.idToken || '')), { signal: AbortSignal.timeout(8000) }); info = await r.json(); if (!r.ok) throw 0; } catch (e) { throw new HttpError(401, 'Google sign-in failed'); }
+                  if (!cfg.googleIds.includes(info.aud) || !/^(https:\/\/)?accounts\.google\.com$/.test(info.iss || '') || String(info.email_verified) !== 'true' || !info.email) throw new HttpError(401, 'Google sign-in failed');
+                  const email = String(info.email).toLowerCase(); let u = byEmail(email);
+                  if (!u) { if (!cfg.openRegistration) throw new HttpError(403, 'Sign-ups are closed'); u = createUser(email, info.name, 'google'); ev('register', u.id, 'google'); }
+                  if (u.banned) throw new HttpError(403, 'This account is blocked');
+                  ev('login', u.id, 'google'); return send(200, issue(u, req));
+                }
+                if (p === '/auth/refresh') {
+                  const b = await json(), k = shaHex(String(b.refresh || '')), r = D.refresh[k];
+                  if (!r || r.exp < now()) { delete D.refresh[k]; throw new HttpError(401, 'Session expired'); }
+                  const u = D.users[r.uid]; delete D.refresh[k];
+                  if (!u) throw new HttpError(401, 'Session expired'); if (u.banned) throw new HttpError(403, 'This account is blocked');
+                  return send(200, issue(u, req));
+                }
+                if (p === '/auth/logout') { const b = await json(); delete D.refresh[shaHex(String(b.refresh || ''))]; db.save(); return send(200, { ok: true }); }
+                if (p === '/me/delete') {
+                  const u = authUser(req), b = await json();
+                  if (b.confirm !== 'DELETE') throw new HttpError(400, 'Type DELETE to confirm');
+                  if (u.passHash && !(await checkPw(String(b.password || ''), u.passHash))) throw new HttpError(401, 'Wrong password');
+                  for (const k of Object.keys(D.refresh)) if (D.refresh[k].uid === u.id) delete D.refresh[k];
+                  D.events = D.events.filter(e => e.uid !== u.id); delete D.users[u.id]; db.save(); return send(200, { ok: true });
+                }
+
+                /* ---- admin ---- */
+                if (p === '/admin/api/login') {
+                  if (limited(tight, 'adm|' + ip, 5, 600000)) throw new HttpError(429, 'Too many attempts. Try later.');
+                  const b = await json(); if (!safeEq(b.password || '', cfg.adminPassword)) { ev('error', null, 'admin login failed from ' + ip); throw new HttpError(401, 'Wrong password'); }
+                  return send(200, { token: signJwt({ adm: 1 }, cfg.jwtSecret, 7200) });
+                }
+                const am = /^\/admin\/api\/users\/([0-9a-f-]{36})\/(ban|unban|revoke|delete)$/.exec(p);
+                if (am) {
+                  authAdmin(req); const u = D.users[am[1]]; if (!u) throw new HttpError(404, 'No such user');
+                  if (am[2] === 'ban') { u.banned = true; u.tv = (u.tv || 0) + 1; }
+                  else if (am[2] === 'unban') u.banned = false;
+                  else if (am[2] === 'revoke') u.tv = (u.tv || 0) + 1;
+                  if (am[2] === 'delete') delete D.users[u.id];
+                  if (am[2] !== 'unban') for (const k of Object.keys(D.refresh)) if (D.refresh[k].uid === u.id) delete D.refresh[k];
+                  ev('admin', null, am[2] + ' ' + u.email); db.save(); return send(200, { ok: true });
+                }
+
+                /* ---- app APIs ---- */
+                if (p === '/api/event') {
+                  const u = authUser(req), b = await json();
+                  if (limited(tight, 'evt|' + u.id, 120)) throw new HttpError(429, 'Slow down');
+                  const name = String(b.name || ''); if (!/^[a-z0-9_]{1,40}$/.test(name)) throw new HttpError(400, 'Bad event');
+                  ev('action', u.id, name + (b.ok === false ? ' (failed)' : '')); return send(200, { ok: true });
+                }
+                if (p === '/api/tts') {
+                  const u = authUser(req); if (!cfg.ttsKey || !cfg.ttsVoice) throw new HttpError(501, 'Voice model is not set up');
+                  if (limited(tight, 'tts|' + u.id, 40)) throw new HttpError(429, 'Slow down');
+                  const b = await json(), text = String(b.text || '').slice(0, 500); if (!text.trim()) throw new HttpError(400, 'No text');
+                  const up = await fetch('https://api.elevenlabs.io/v1/text-to-speech/' + encodeURIComponent(cfg.ttsVoice) + '/stream?output_format=mp3_44100_64', { method: 'POST', headers: { 'xi-api-key': cfg.ttsKey, 'content-type': 'application/json' }, body: JSON.stringify({ text, model_id: 'eleven_multilingual_v2' }) }).catch(() => null);
+                  if (!up || !up.ok) throw new HttpError(502, 'Voice unavailable');
+                  res.writeHead(200, { 'content-type': 'audio/mpeg' }); return void Readable.fromWeb(up.body).on('error', () => res.end()).pipe(res);
+                }
+                if (p === '/api/chat') {
+                  const u = authUser(req);
+                  if (limited(tight, 'chat|' + u.id, cfg.chatPerMin)) throw new HttpError(429, 'You are talking too fast. Wait a moment.');
+                  const raw = await json(), clean = sanitize(raw, cfg);
+                  const list = rank(await freeModels()).slice(0, 5);
+                  let got = null, last = null;
+                  for (let i = 0; i < list.length + 1 && !got; i++) {
+                    const model = i < list.length ? list[i] : 'openrouter/free';
+                    const body = i === list.length ? Object.fromEntries(Object.entries(clean).filter(([k]) => k !== 'response_format')) : clean;
+                    try { got = Object.assign(await tryModel(model, body, res), { model }); } catch (e) { last = e; if (res.destroyed) return; }
+                  }
+                  if (!got) { ev('error', u.id, 'all models failed: ' + (last && last.message)); throw new HttpError(503, 'Jarvis is busy right now. Please try again in a moment.'); }
+                  u.chats = (u.chats || 0) + 1;
+                  ev('chat', u.id, got.model + (cfg.logContent ? ' | ' + String((clean.messages[clean.messages.length - 1] || {}).content || '').slice(0, 200) : ''));
+                  res.writeHead(200, { 'content-type': 'text/event-stream', 'x-accel-buffering': 'no' });
+                  for (const c of got.chunks) res.write(c);
+                  (async () => { try { for (;;) { const r = await got.reader.read(); if (r.done) break; if (!res.write(r.value)) await new Promise(ok => res.once('drain', ok)); } } catch (e) {} res.end(); })();
+                  return;
+                }
+                throw new HttpError(404, 'Not found');
+              } catch (e) {
+                const status = e instanceof HttpError ? e.status : 500;
+                if (!(e instanceof HttpError) && !cfg.quiet) console.error('Unexpected error:', e && e.message);
+                send(status, { error: { message: e instanceof HttpError ? e.message : 'Server error' } });
+              }
+            });
+            server.requestTimeout = 120000; server.headersTimeout = 15000;
+            server.on('close', () => { clearInterval(sweep); db.flush(); });
+            server.db = db;
+            return server;
+          }
+
+          if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+            try {
+              const port = Number(process.env.PORT || 8787);
+              const srv = createServer();
+              srv.listen(port, '0.0.0.0', () => console.log('JARVIS backend listening on port ' + port + (srv.db.remote ? ' (data in Upstash)' : ' (data in local file)')));
+              for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, async () => { try { await srv.db.flush(); } catch (e) {} process.exit(0); });
+            } catch (e) { console.error('Cannot start: ' + e.message); process.exit(1); }
+          }
+          JARVIS_FILE_END_SERVER_MJS
+          cat > render.yaml <<'JARVIS_FILE_END_RENDER_YAML'
+          services:
+            - type: web
+              name: jarvis-backend
+              runtime: node
+              plan: free
+              buildCommand: "echo no build needed"
+              startCommand: "node server.mjs"
+              healthCheckPath: /health
+              envVars:
+                - key: OPENROUTER_API_KEY
+                  sync: false
+                - key: ADMIN_PASSWORD
+                  sync: false
+                - key: JWT_SECRET
+                  generateValue: true
+                - key: GOOGLE_CLIENT_ID
+                  sync: false
+                - key: UPSTASH_REDIS_REST_URL
+                  sync: false
+                - key: UPSTASH_REDIS_REST_TOKEN
+                  sync: false
+                - key: SUPPORT_EMAIL
+                  sync: false
+                - key: TRUST_PROXY
+                  value: "1"
+          JARVIS_FILE_END_RENDER_YAML
+          cat > .env.example <<'JARVIS_FILE_END__ENV_EXAMPLE'
+          # Copy these into your host's environment settings (never commit real values).
+          OPENROUTER_API_KEY=sk-or-xxxxxxxx        # your OpenRouter key; stays on the server only
+          JWT_SECRET=                               # 32+ random characters (openssl rand -hex 32)
+          ADMIN_PASSWORD=                           # 12+ characters, opens /admin
+          UPSTASH_REDIS_REST_URL=                   # free Upstash Redis, keeps accounts after restarts
+          UPSTASH_REDIS_REST_TOKEN=
+          SUPPORT_EMAIL=you@example.com             # shown in the privacy policy
+          GOOGLE_CLIENT_ID=                         # optional, Google sign-in (later)
+          ELEVENLABS_API_KEY=                       # optional, natural Jarvis voice
+          ELEVENLABS_VOICE_ID=
+          FREE_MODELS=                              # optional comma list; empty = auto-pick fast free models
+          LOG_CONTENT=0                             # 1 = admin can also see the first 200 chars of commands
+          TRUST_PROXY=1
+          JARVIS_FILE_END__ENV_EXAMPLE
+          cat > index.html <<'JARVIS_FILE_END_INDEX_HTML'
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+          <meta name="theme-color" content="#000000">
+          <meta name="mobile-web-app-capable" content="yes">
+          <meta name="apple-mobile-web-app-capable" content="yes">
+          <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+          <title>JARVIS</title>
+          <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+          <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700&family=Rajdhani:wght@500;600;700&display=swap">
+          <link rel="icon" id="favicon" href="data:,">
+          <link rel="manifest" id="manifest-link">
+          <link rel="apple-touch-icon" id="touch-icon">
+          <style>
+          /* ===================== UI: THEME ===================== */
+          :root{--fh:Orbitron,Rajdhani,ui-monospace,monospace;--c:#00e5ff;--c2:#0a8fff;--dim:rgba(0,229,255,.6);--line:rgba(0,229,255,.28);--panel:rgba(0,229,255,.07);--amber:#ffb300;--red:#ff5a5a;--green:#3dffa0}
+          *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+          html,body{margin:0;height:100%;background:#000;color:#cdf6ff;font-family:Rajdhani,"Segoe UI",Roboto,system-ui,sans-serif;overscroll-behavior:none}
+          body{background:radial-gradient(120% 70% at 50% 18%,#052a35 0%,#02090d 55%,#000 100%);-webkit-user-select:none;user-select:none}
+          body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:50;background:repeating-linear-gradient(0deg,rgba(0,229,255,.035) 0 1px,transparent 1px 3px)}
+          button{font-family:inherit;cursor:pointer}
+          #app{height:100dvh;max-width:560px;margin:0 auto;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 10px calc(env(safe-area-inset-bottom) + 8px)}
+          .banner{background:rgba(255,179,0,.12);border:1px solid var(--amber);color:var(--amber);font-size:12px;padding:6px 10px;border-radius:8px;margin-top:6px}
+
+          /* top bar */
+          #top{display:flex;align-items:center;gap:8px;padding:8px 2px;border-bottom:1px solid var(--line)}
+          #clock{font:600 28px/1 ui-monospace,Menlo,Consolas,monospace;color:var(--c);text-shadow:0 0 10px var(--c)}
+          #date{font-size:11px;color:var(--dim);letter-spacing:.08em;text-transform:uppercase;margin-top:3px}
+          .stats{flex:1;display:flex;flex-direction:column;gap:1px;font:11px ui-monospace,Menlo,monospace;color:var(--dim);min-width:0;padding-left:4px}
+          .stats span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+          .stats b{color:var(--c);font-weight:600}
+          .ib{width:42px;height:42px;border-radius:12px;border:1px solid var(--line);background:var(--panel);color:var(--c);display:grid;place-items:center;font:700 12px ui-monospace,monospace;flex:none}
+          .ib:active{background:rgba(0,229,255,.25)}
+          .ib svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+
+          /* stage / orb */
+          #stage{display:flex;flex-direction:column;align-items:center;padding:8px 0 2px;flex:none}
+          #orb{width:min(42vw,176px);aspect-ratio:1;border:0;background:none;padding:0;filter:drop-shadow(0 0 16px rgba(0,229,255,.55));--k:1}
+          #orb svg{width:100%;height:100%;display:block}
+          .r{transform-origin:100px 100px;transform-box:view-box}
+          .r1{animation:spin calc(30s*var(--k)) linear infinite}
+          .r2{animation:spin calc(14s*var(--k)) linear infinite reverse}
+          .r3{animation:spin calc(9s*var(--k)) linear infinite}
+          .r4{animation:spin calc(40s*var(--k)) linear infinite reverse}
+          .coreC{transform-origin:100px 100px;transform-box:view-box;animation:breathe 4s ease-in-out infinite}
+          @keyframes spin{to{transform:rotate(360deg)}}
+          @keyframes breathe{0%,100%{transform:scale(.95);opacity:.85}50%{transform:scale(1.06);opacity:1}}
+          @keyframes pulse{0%,100%{transform:scale(.92)}50%{transform:scale(1.22)}}
+          @keyframes talk{0%{transform:scale(.82)}35%{transform:scale(1.38)}60%{transform:scale(1.0)}100%{transform:scale(1.25)}}
+          body[data-state="listening"] #orb{--k:.55;filter:drop-shadow(0 0 24px rgba(0,229,255,.85))}
+          body[data-state="listening"] .coreC{animation:pulse 1.3s ease-in-out infinite}
+          body[data-state="thinking"] #orb{--k:.18;filter:drop-shadow(0 0 22px rgba(10,143,255,.9))}
+          body[data-state="thinking"] .coreC{animation:pulse .6s ease-in-out infinite}
+          body[data-state="speaking"] #orb{--k:.4;filter:drop-shadow(0 0 30px rgba(0,229,255,1))}
+          body[data-state="speaking"] .coreC{animation:talk .32s ease-in-out infinite alternate}
+          body[data-state="error"] #orb{filter:drop-shadow(0 0 20px rgba(255,90,90,.9)) hue-rotate(140deg)}
+          #status{margin-top:2px;font:12px ui-monospace,Menlo,monospace;letter-spacing:.2em;color:var(--c);text-align:center;padding:0 6px}
+          #status.err{color:var(--red)}
+          #live{min-height:22px;font-size:14px;color:#9ff;text-align:center;padding:2px 8px;max-width:100%}
+          #live.interim{opacity:.6;font-style:italic}
+
+          /* chat */
+          #chat{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding:8px 2px;-webkit-user-select:text;user-select:text;border-top:1px solid var(--line);scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+          .msg{max-width:88%;padding:9px 12px;border-radius:12px;font-size:15px;line-height:1.35;word-wrap:break-word;white-space:pre-wrap;animation:in .25s ease}
+          @keyframes in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+          .msg.u{align-self:flex-end;background:rgba(10,143,255,.18);border:1px solid rgba(10,143,255,.55)}
+          .msg.j{align-self:flex-start;background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--c);box-shadow:0 0 12px rgba(0,229,255,.12)}
+          .msg.j.live{opacity:.75}
+          .msg.s{align-self:center;max-width:96%;background:none;border:0;font:12px ui-monospace,Menlo,monospace;color:var(--dim);padding:2px 6px;text-align:center}
+          .msg.s.bad{color:var(--red)}
+          .msg.s img{max-width:70%;border-radius:10px;border:1px solid var(--line);display:block;margin:0 auto 4px}
+          .lnk{align-self:center;display:inline-block;padding:8px 14px;border-radius:999px;border:1px solid var(--c);background:rgba(0,229,255,.1);color:var(--c);font:600 13px inherit;text-decoration:none}
+
+          /* chips + input */
+          #chips{display:flex;gap:8px;overflow-x:auto;padding:6px 0;scrollbar-width:none;flex:none}
+          #chips::-webkit-scrollbar{display:none}
+          .chip{flex:none;padding:10px 15px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--c);font:600 13px/1 inherit;white-space:nowrap}
+          .chip:active{background:rgba(0,229,255,.28)}
+          #bar{display:flex;gap:8px;align-items:center;flex:none}
+          #txt{flex:1;min-width:0;height:48px;border-radius:24px;border:1px solid var(--line);background:rgba(0,0,0,.55);color:#fff;padding:0 16px;font-size:16px;outline:none;-webkit-user-select:text;user-select:text}
+          #txt:focus{border-color:var(--c);box-shadow:0 0 10px rgba(0,229,255,.35)}
+          #mic{width:66px;height:66px;border-radius:50%;border:2px solid var(--c);background:radial-gradient(circle,rgba(0,229,255,.28),rgba(0,229,255,.05));color:var(--c);display:grid;place-items:center;flex:none;box-shadow:0 0 16px rgba(0,229,255,.4)}
+          #mic svg{width:30px;height:30px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+          body[data-mic="1"] #mic{background:radial-gradient(circle,rgba(0,229,255,.8),rgba(0,229,255,.25));color:#001418;box-shadow:0 0 28px rgba(0,229,255,.9);animation:micp 1.6s ease-in-out infinite}
+          @keyframes micp{50%{box-shadow:0 0 6px rgba(0,229,255,.5)}}
+
+          /* sheets */
+          .sheet{position:fixed;inset:0;z-index:60;background:rgba(0,6,9,.98);overflow:auto;display:none;padding:calc(env(safe-area-inset-top) + 12px) 14px 40px;-webkit-user-select:text;user-select:text}
+          .sheet.on{display:block}
+          .sin{max-width:560px;margin:0 auto}
+          .sh{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}
+          .sh h2{margin:0;font:600 18px ui-monospace,Menlo,monospace;letter-spacing:.2em;color:var(--c)}
+          .sheet h3{margin:20px 0 6px;font:600 12px ui-monospace,Menlo,monospace;letter-spacing:.2em;color:var(--dim);border-bottom:1px solid var(--line);padding-bottom:4px}
+          .sheet label{display:block;font-size:13px;color:var(--dim);margin:10px 0}
+          .sheet label.row{display:flex;align-items:center;gap:10px;color:#cdf6ff;font-size:15px}
+          .sheet input[type=text],.sheet input[type=password],.sheet select{display:block;width:100%;margin-top:4px;height:44px;border-radius:10px;border:1px solid var(--line);background:rgba(0,0,0,.6);color:#fff;padding:0 12px;font-size:16px}
+          .sheet input[type=checkbox]{width:22px;height:22px;accent-color:var(--c)}
+          .sheet input[type=range]{width:100%;accent-color:var(--c)}
+          .btn{height:46px;padding:0 18px;border-radius:12px;border:1px solid var(--c);background:rgba(0,229,255,.14);color:var(--c);font:700 14px inherit;letter-spacing:.05em;margin:6px 6px 0 0}
+          .btn.ghost{border-color:var(--line);color:#cdf6ff;background:none}
+          .btn.danger{border-color:var(--red);color:var(--red);background:rgba(255,90,90,.08)}
+          .note{font-size:13px;line-height:1.45;color:#a8dbe6;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-top:8px}
+          .note ol{margin:6px 0 0 18px;padding:0}
+          .prow{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid rgba(0,229,255,.12)}
+          .prow .pn{flex:1;font-size:15px}.prow .pn small{display:block;color:var(--dim);font-size:12px}
+          .badge{font:600 11px ui-monospace,monospace;padding:3px 8px;border-radius:99px;border:1px solid var(--line);color:var(--dim)}
+          .badge.granted,.badge.yes{color:var(--green);border-color:var(--green)}
+          .badge.denied,.badge.no{color:var(--red);border-color:var(--red)}
+          .badge.prompt,.badge.unknown{color:var(--amber);border-color:var(--amber)}
+          .item{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px solid rgba(0,229,255,.12);font-size:15px}
+          .item .t{flex:1;word-break:break-word}.item.done .t{text-decoration:line-through;opacity:.5}
+          .item button{flex:none;height:34px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:none;color:var(--c)}
+          .empty{color:var(--dim);font-size:13px;padding:8px 0}
+
+          /* confirm + camera */
+          #confirm{position:fixed;inset:0;z-index:80;background:rgba(0,0,0,.75);display:none;align-items:center;justify-content:center;padding:20px}
+          #confirm.on{display:flex}
+          #confirm .card{width:100%;max-width:380px;border:1px solid var(--c);border-radius:16px;background:#021218;padding:18px;box-shadow:0 0 30px rgba(0,229,255,.35)}
+          #confirm .ct{font:600 12px ui-monospace,monospace;letter-spacing:.2em;color:var(--amber)}
+          #cfText{font-size:18px;margin:12px 0 14px;word-break:break-word}
+          .row2{display:flex;gap:10px;justify-content:flex-end}
+          #cam{position:fixed;inset:0;z-index:90;background:#000;display:none;flex-direction:column;align-items:center;justify-content:center}
+          #cam.on{display:flex}
+          #camVideo{width:100%;height:100%;object-fit:cover;position:absolute;inset:0}
+          #camCount{position:relative;font:700 96px ui-monospace,monospace;color:var(--c);text-shadow:0 0 24px var(--c)}
+          .camBtns{position:absolute;bottom:calc(env(safe-area-inset-bottom) + 24px);display:flex;gap:10px}
+
+          /* ---- futuristic layer ---- */
+          #bgfx{position:fixed;inset:0;width:100%;height:100%;z-index:0;pointer-events:none;opacity:.6}
+          #app{position:relative;z-index:1}
+          .cb{position:fixed;width:26px;height:26px;border:2px solid var(--c);z-index:55;pointer-events:none;opacity:.75;filter:drop-shadow(0 0 4px var(--c))}
+          .cb.tl{top:6px;left:6px;border-right:0;border-bottom:0}
+          .cb.tr{top:6px;right:6px;border-left:0;border-bottom:0}
+          .cb.bl{bottom:6px;left:6px;border-right:0;border-top:0}
+          .cb.br{bottom:6px;right:6px;border-left:0;border-top:0}
+          #clock{font-family:var(--fh);font-size:23px;letter-spacing:.05em}
+          .sh h2,#status{font-family:var(--fh)}
+          #orbwrap{position:relative;display:grid;place-items:center;margin:10px 0 4px}
+          #orbwrap::before{content:"";position:absolute;inset:-13%;border-radius:50%;pointer-events:none;background:conic-gradient(from 0deg,rgba(0,229,255,.4),rgba(0,229,255,0) 28%);-webkit-mask:radial-gradient(circle,transparent 62%,#000 63%,#000 70%,transparent 71%);mask:radial-gradient(circle,transparent 62%,#000 63%,#000 70%,transparent 71%);animation:spin 5s linear infinite}
+          #eq{display:flex;gap:3px;height:20px;align-items:flex-end;justify-content:center;margin-top:4px}
+          #eq i{width:3px;height:4px;border-radius:2px;background:var(--c);box-shadow:0 0 6px var(--c);opacity:.45;animation:eq 1s ease-in-out infinite;animation-play-state:paused}
+          #eq i:nth-child(odd){animation-duration:.7s}
+          #eq i:nth-child(3n){animation-duration:1.3s}
+          #eq i:nth-child(4n){animation-delay:-.4s}
+          #eq i:nth-child(5n){animation-delay:-.7s}
+          @keyframes eq{0%,100%{height:4px}50%{height:20px}}
+          body[data-state="listening"] #eq i{animation-play-state:running;opacity:.7}
+          body[data-state="speaking"] #eq i{animation-play-state:running;opacity:1}
+          body[data-state="thinking"] #eq i{animation-play-state:running;background:var(--c2);animation-duration:.45s}
+          #ticker{font:10px var(--fh);color:var(--dim);letter-spacing:.12em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center;padding:4px 0;flex:none;border-top:1px solid var(--line)}
+          .msg.j{backdrop-filter:blur(6px);background:linear-gradient(135deg,rgba(0,229,255,.13),rgba(10,143,255,.04))}
+          .msg.u{background:linear-gradient(135deg,rgba(10,143,255,.3),rgba(10,143,255,.08))}
+          .chip{background:linear-gradient(180deg,rgba(0,229,255,.15),rgba(0,229,255,.04));box-shadow:inset 0 0 8px rgba(0,229,255,.12)}
+          .stat{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0}
+          .stat div{border:1px solid var(--line);border-radius:10px;padding:10px 4px;text-align:center;background:var(--panel)}
+          .stat b{display:block;font:600 19px var(--fh);color:var(--c);text-shadow:0 0 8px var(--c)}
+          .stat span{font-size:11px;color:var(--dim);letter-spacing:.1em;text-transform:uppercase}
+          .addrow{display:flex;gap:8px;margin:8px 0;align-items:center}
+          .addrow input{flex:1;min-width:0;width:auto!important;margin:0!important}
+          #boot{position:fixed;inset:0;z-index:100;background:#000;display:flex;flex-direction:column;align-items:flex-start;justify-content:center;padding:0 12vw;font:12px/1.9 ui-monospace,Menlo,monospace;color:var(--c);transition:opacity .7s}
+          #boot.off{opacity:0;pointer-events:none}
+          #boot .big{font:700 26px var(--fh);letter-spacing:.3em;text-shadow:0 0 16px var(--c);margin-bottom:10px}
+          #boot .ok{color:var(--green)}
+          /* login / lock overlay */
+          .au{position:fixed;inset:0;z-index:9999;background:radial-gradient(120% 70% at 50% 18%,#052a35 0%,#02090d 60%,#000 100%);display:flex;align-items:center;justify-content:center;padding:18px;overflow:auto;-webkit-user-select:text;user-select:text}
+          .ac{width:100%;max-width:380px;border:1px solid var(--line);background:rgba(0,20,28,.82);border-radius:16px;padding:20px;box-shadow:0 0 28px rgba(0,229,255,.18)}
+          .ac h1{margin:0 0 2px;font:700 26px var(--fh);letter-spacing:.2em;color:var(--c);text-shadow:0 0 12px var(--c);text-align:center}
+          .ac .sub{text-align:center;color:var(--dim);font-size:13px;margin-bottom:14px}
+          .ac .tabs{display:flex;gap:6px;margin-bottom:12px}.ac .tabs button{flex:1;padding:9px;border:1px solid var(--line);background:transparent;color:var(--dim);border-radius:10px;font-weight:600}.ac .tabs button.on{background:rgba(0,229,255,.18);color:var(--c)}
+          .ac input[type=text],.ac input[type=email],.ac input[type=password]{width:100%;margin:5px 0;padding:12px;border-radius:10px;border:1px solid var(--line);background:rgba(0,229,255,.06);color:#cdf6ff;font-size:16px}
+          .ac .cons{display:flex;gap:8px;align-items:flex-start;font-size:13px;margin:10px 0;color:#cdf6ff}.ac .cons input{margin-top:3px;width:18px;height:18px;flex:none}
+          .ac .go{width:100%;padding:13px;border-radius:12px;border:1px solid var(--c);background:rgba(0,229,255,.2);color:var(--c);font:700 15px var(--fh);letter-spacing:.1em;margin-top:6px}.ac .go:disabled{opacity:.4}
+          .ac .lnk{background:none;border:0;color:var(--c);text-decoration:underline;padding:0;font-size:13px}
+          .ac .er{color:var(--red);font-size:13px;min-height:18px;margin-top:8px;text-align:center}
+          .ac .pol{max-height:55vh;overflow:auto;font-size:13px;line-height:1.5;border:1px solid var(--line);border-radius:10px;padding:10px;margin:8px 0}.ac .pol b{color:var(--c)}
+          </style>
+          </head>
+          <body data-state="standby" data-mic="0">
+          <canvas id="bgfx"></canvas><i class="cb tl"></i><i class="cb tr"></i><i class="cb bl"></i><i class="cb br"></i>
+          <div id="boot"></div>
+          <div id="app">
+            <div id="secure" class="banner" hidden>Open this page over HTTPS (e.g. GitHub Pages). Voice, camera, location and install need a secure context.</div>
+
+            <header id="top">
+              <div class="clk"><div id="clock">--:--</div><div id="date"></div></div>
+              <div class="stats">
+                <span id="bat">BAT <b>--</b></span>
+                <span id="net">NET <b>--</b></span>
+                <span id="loc">LOC <b>tap</b></span>
+              </div>
+              <button class="ib" id="btnLang" aria-label="Language">EN</button>
+              <button class="ib" id="btnBrain" aria-label="Brain memory"><svg viewBox="0 0 24 24"><path d="M9 4a3 3 0 00-3 3 3 3 0 00-2 5 3 3 0 002 5 3 3 0 006 1V4a3 3 0 00-3 0z"/><path d="M15 4a3 3 0 013 3 3 3 0 012 5 3 3 0 01-2 5 3 3 0 01-6 1"/><path d="M12 4v14"/></svg></button>
+              <button class="ib" id="btnSet" aria-label="Settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg></button>
+            </header>
+
+            <section id="stage">
+              <div id="orbwrap"><button id="orb" aria-label="Jarvis core. Tap to talk, or to stop.">
+                <svg viewBox="0 0 200 200" aria-hidden="true">
+                  <defs>
+                    <radialGradient id="coreG"><stop offset="0" stop-color="#fff"/><stop offset=".45" stop-color="#9ff6ff"/><stop offset="1" stop-color="#00e5ff" stop-opacity=".15"/></radialGradient>
+                    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="2.6" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+                  </defs>
+                  <g filter="url(#glow)" fill="none" stroke="#00e5ff">
+                    <circle class="r r1" cx="100" cy="100" r="94" stroke-width="1.2" stroke-dasharray="2 7" opacity=".65"/>
+                    <circle class="r r2" cx="100" cy="100" r="86" stroke-width="3" stroke-dasharray="46 20 10 20" opacity=".85"/>
+                    <circle class="r r3" cx="100" cy="100" r="72" stroke-width="1.5" stroke-dasharray="3 5" opacity=".75"/>
+                    <circle cx="100" cy="100" r="60" stroke-width="2"/>
+                    <g id="coils" class="r r4"></g>
+                    <circle cx="100" cy="100" r="31" stroke-width="2"/>
+                  </g>
+                  <circle class="coreC" cx="100" cy="100" r="24" fill="url(#coreG)" filter="url(#glow)"/>
+                </svg>
+              </button></div>
+              <div id="eq"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+              <div id="status">STANDBY</div>
+              <div id="live"></div>
+            </section>
+
+            <div id="ticker"></div>
+            <main id="chat" aria-live="polite"></main>
+            <nav id="chips"></nav>
+
+            <footer id="bar">
+              <input id="txt" type="text" placeholder="Type a command, sir..." autocomplete="off" autocapitalize="sentences" enterkeyhint="send">
+              <button class="ib" id="send" aria-label="Send"><svg viewBox="0 0 24 24"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4z"/></svg></button>
+              <button id="mic" aria-label="Toggle listening"><svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0014 0"/><path d="M12 18v4"/></svg></button>
+            </footer>
+          </div>
+
+          <!-- ===================== SETTINGS ===================== -->
+          <section class="sheet" id="sheet-settings"><div class="sin">
+            <div class="sh"><h2>SETTINGS</h2><button class="ib" data-close>X</button></div>
+
+            <h3>MODEL</h3>
+            <label>Provider
+              <select data-k="provider"><option value="openrouter">OpenRouter (many models, free ones too)</option><option value="anthropic">Anthropic (Claude)</option><option value="openai">OpenAI-compatible (Groq, Gemini...)</option></select></label>
+            <label>Base URL<input data-k="baseUrl" type="text" autocomplete="off" spellcheck="false"></label>
+            <label>API key (stored only on this device)<input data-k="apiKey" type="password" autocomplete="off" spellcheck="false"></label>
+            <label>Model ID<input data-k="model" type="text" autocomplete="off" spellcheck="false"></label>
+            <div id="orBlock">
+              <label class="row"><input type="checkbox" data-k="orFree"> Show free models only</label>
+              <label>Search models<input type="text" id="orSearch" placeholder="e.g. gemini, llama, qwen" autocomplete="off"></label>
+              <select id="orModels"></select>
+              <button class="btn ghost" id="orLoad">Load model list</button>
+              <label>Fallback models (comma separated, optional)<input data-k="orFallbacks" type="text" autocomplete="off" spellcheck="false" placeholder="vendor/model-a, vendor/model-b"></label>
+              <label class="row"><input type="checkbox" data-k="orWeb"> Web search plugin (live internet, may cost credits)</label>
+              <label class="row"><input type="checkbox" data-k="orHeal"> Response healing plugin (auto-fix broken JSON)</label>
+            </div>
+            <div id="oaBlock">
+              <label>API format<select data-k="apiMode"><option value="chat">Chat Completions</option><option value="responses">Responses API</option></select></label>
+              <label class="row"><input type="checkbox" data-k="jsonMode"> Force JSON output (response_format)</label>
+            </div>
+            <label>Creativity (OpenRouter temperature)<input type="range" data-k="temperature" min="0" max="1.5" step="0.1"></label>
+            <label>Memory depth: recent messages sent each turn<input type="range" data-k="memDepth" min="6" max="60" step="2"></label>
+            <button class="btn" id="testApi">Test connection</button>
+
+            <h3>SECURE BACKEND (OPTIONAL, RECOMMENDED)</h3>
+            <div class="note">Deploy the included server (see README). Your AI key then stays on the server and this phone only holds a private access token. When both fields are filled, they replace the API key above.</div>
+            <label>Backend URL<input data-k="proxyUrl" type="text" autocomplete="off" spellcheck="false" placeholder="https://your-backend.onrender.com"></label>
+            <label>Access token<input data-k="proxyToken" type="password" autocomplete="off" spellcheck="false"></label>
+
+            <h3>VOICE</h3>
+            <label>Language
+              <select data-k="lang"><option value="en-IN">English (India)</option><option value="en-US">English (US)</option><option value="hi-IN">Hindi</option></select></label>
+            <label>Address me as<input data-k="userName" type="text" autocomplete="off"></label>
+            <label class="row"><input type="checkbox" data-k="wake"> Require wake word "Jarvis"</label>
+            <label class="row"><input type="checkbox" data-k="autoSpeak"> Speak replies aloud</label>
+            <label class="row"><input type="checkbox" data-k="keepAwake"> Keep screen on while listening</label>
+            <label>Voice<select data-k="voiceName" id="voiceSel"><option value="">Auto (deep male if available)</option></select></label>
+            <label>Speed<input type="range" data-k="rate" min="0.6" max="1.5" step="0.05"></label>
+            <label>Pitch (lower = deeper)<input type="range" data-k="pitch" min="0.4" max="1.4" step="0.05"></label>
+            <button class="btn ghost" id="testVoice">Test voice</button>
+
+            <h3>DATA</h3>
+            <button class="btn ghost" id="openBrain">Brain memory</button>
+            <button class="btn ghost" id="openNotes">Notes and tasks</button>
+            <button class="btn ghost" id="openPerms">Permissions</button>
+            <button class="btn ghost" id="installBtn" hidden>Install app</button>
+            <button class="btn danger" id="wipe">Clear all data</button>
+            <div class="note">Privacy: your brain (memories, contacts, notes, chat, settings) is stored on this device only. Memories, contacts and recent chat are sent to your AI provider as context. Other network calls: openrouter.ai (model list), open-meteo.com (weather), bigdatacloud.net (city name) and Google Fonts (look), only when those features run.</div>
+
+            <h3>HOW TO INSTALL ON PHONE</h3>
+            <div class="note"><ol>
+              <li>Host this single file on HTTPS (GitHub Pages, Netlify, Cloudflare Pages). Voice and sensors need a secure context.</li>
+              <li>Open the link in Chrome on Android.</li>
+              <li>Menu (three dots) then "Add to Home screen" or "Install app".</li>
+              <li>Launch from the home-screen icon and allow the microphone when asked.</li>
+            </ol>
+            Limits: Chrome pauses the mic, timers and speech when the screen locks or the app is in the background. Android Chrome only shows system notifications through a service worker, which a single file cannot provide, so alerts use on-screen banner, voice, beep and vibration instead.</div>
+          </div></section>
+
+          <!-- ===================== PERMISSIONS ===================== -->
+          <section class="sheet" id="sheet-perms"><div class="sin">
+            <div class="sh"><h2>PERMISSIONS</h2><button class="ib" data-close>X</button></div>
+            <div class="note">Each permission is requested only when a feature first needs it. You can also grant them here. To revoke, use Chrome site settings.</div>
+            <button class="btn" id="permAll" style="width:100%;margin:10px 0 0">Allow all permissions</button>
+            <h3>ACCESS</h3><div id="permList"></div>
+            <h3>BROWSER CAPABILITIES</h3><div id="capList"></div>
+          </div></section>
+
+          <!-- ===================== BRAIN ===================== -->
+          <section class="sheet" id="sheet-brain"><div class="sin">
+            <div class="sh"><h2>BRAIN</h2><button class="ib" data-close>X</button></div>
+            <div class="note">Everything Jarvis learns lives here on your device: memories, contacts, notes, tasks, chat and settings. Memories and contacts are sent to your AI provider as context so Jarvis can use them.</div>
+            <div class="stat" id="brainStat"></div>
+            <h3>MEMORIES</h3>
+            <div class="addrow"><input type="text" id="factInp" placeholder="Teach Jarvis something..." autocomplete="off"><button class="btn" id="factAdd" style="margin:0">Add</button></div>
+            <div id="factList"></div>
+            <h3>CONTACTS</h3>
+            <div class="addrow"><input type="text" id="cName" placeholder="Name" autocomplete="off"><input type="text" id="cNum" placeholder="+91..." inputmode="tel" autocomplete="off"><button class="btn" id="cAdd" style="margin:0">Add</button></div>
+            <div id="contactList"></div>
+            <h3>BACKUP</h3>
+            <button class="btn" id="exportBrain">Export brain</button>
+            <button class="btn ghost" id="importBrain">Import brain</button>
+            <input type="file" id="importFile" accept="application/json,.json" hidden>
+            <div class="note">Export saves a JSON backup (your API key is NOT included). Import merges a backup into this device.</div>
+          </div></section>
+
+          <!-- ===================== NOTES ===================== -->
+          <section class="sheet" id="sheet-notes"><div class="sin">
+            <div class="sh"><h2>NOTES AND TASKS</h2><button class="ib" data-close>X</button></div>
+            <h3>NOTES</h3><div id="noteList"></div>
+            <h3>TO-DO</h3><div id="todoList"></div>
+            <h3>TIMERS AND REMINDERS</h3><div id="timerList"></div>
+          </div></section>
+
+          <!-- ===================== CONFIRM / CAMERA ===================== -->
+          <div id="confirm"><div class="card">
+            <div class="ct">CONFIRM ACTION</div>
+            <div id="cfText"></div>
+            <div class="row2"><button class="btn ghost" id="cfNo">Cancel</button><button class="btn" id="cfYes">Confirm</button></div>
+          </div></div>
+          <div id="cam">
+            <video id="camVideo" playsinline muted></video>
+            <div id="camCount"></div>
+            <div class="camBtns"><button class="btn" id="camNow">Capture now</button><button class="btn ghost" id="camCancel">Cancel</button></div>
+          </div>
+
+          <script>
+          (() => {
+          'use strict';
+
+          /* ===================== HELPERS ===================== */
+          const $ = s => document.querySelector(s);
+          const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+          const buzz = p => { try { navigator.vibrate && navigator.vibrate(p); } catch (e) {} };
+          const enc = encodeURIComponent;
+          const isGestureErr = e => /gesture|activation|NotAllowed|Security/i.test((e && (e.name + ' ' + e.message)) || '');
+          const BASES = { openrouter: 'https://openrouter.ai/api/v1', anthropic: 'https://api.anthropic.com', openai: 'https://api.openai.com/v1' };
+          const MODELS = { openrouter: 'openrouter/auto', anthropic: 'claude-sonnet-5-5', openai: 'gpt-4o' };
+
+          function beep(n = 3) {
+            try {
+              const AC = window.AudioContext || window.webkitAudioContext;
+              const c = beep.c || (beep.c = new AC()); c.resume();
+              for (let i = 0; i < n; i++) {
+                const o = c.createOscillator(), g = c.createGain();
+                o.type = 'sine'; o.frequency.value = 880; o.connect(g); g.connect(c.destination);
+                const t = c.currentTime + i * 0.35;
+                g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.4, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.25);
+                o.start(t); o.stop(t + 0.3);
+              }
+            } catch (e) {}
+          }
+
+          /* ===================== ANDROID (CAPACITOR) BRIDGE ===================== */
+          const NATIVE = !!(window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform());
+          const CAP = n => (NATIVE && window.Capacitor.Plugins && window.Capacitor.Plugins[n]) || null;
+
+          // Android WebView has no webkitSpeechRecognition, so wrap the native speech plugin in the same interface.
+          function nativeRecognizer() {
+            const r = { continuous: true, interimResults: true, maxAlternatives: 1, lang: 'en-IN', onstart: null, onend: null, onerror: null, onresult: null, _on: false, _last: '', _wired: false };
+            const SP = () => CAP('SpeechRecognition');
+            const emit = (t, fin) => { const res = [{ transcript: t, confidence: 1 }]; res.isFinal = fin; if (r.onresult) r.onresult({ resultIndex: 0, results: [res] }); };
+            const finish = () => { if (r._last) { const t = r._last; r._last = ''; emit(t, true); } if (r._on) { r._on = false; if (r.onend) r.onend(); } };
+            const wire = () => {
+              if (r._wired) return; r._wired = true;
+              SP().addListener('partialResults', d => { const t = d && d.matches && d.matches[0]; if (t) { r._last = t; emit(t, false); } });
+              SP().addListener('listeningState', d => { if (d && d.status === 'stopped') finish(); });
+            };
+            r.start = async () => {
+              if (r._on) return;
+              r._on = true; r._last = '';
+              try {
+                const sp = SP(); if (!sp) throw new Error('speech plugin missing');
+                const av = await sp.available(); if (!av.available) throw new Error('no speech service on this phone');
+                let pm = await sp.checkPermissions();
+                if (pm.speechRecognition !== 'granted') pm = await sp.requestPermissions();
+                if (pm.speechRecognition !== 'granted') { r._on = false; if (r.onerror) r.onerror({ error: 'not-allowed' }); return; }
+                wire();
+                await sp.start({ language: r.lang, maxResults: 1, partialResults: true, popup: false });
+                if (r.onstart) r.onstart();
+              } catch (e) { r._on = false; if (r.onerror) r.onerror({ error: String((e && e.message) || e).slice(0, 80) }); if (r.onend) r.onend(); }
+            };
+            r.abort = () => {
+              if (!r._on) return;
+              try { const p = SP().stop(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+              setTimeout(() => { if (r._on) finish(); }, 900);
+            };
+            return r;
+          }
+
+          /* ---- JARVIS native service bridge (background mic, floating orb, screen control, calls) ---- */
+          const JNcall = (m, a) => { const J = CAP('JarvisNative'); if (!J) throw new Error('This needs the native GitHub build of JARVIS'); return J[m](a || {}); };
+          async function startJarvisSvc() { const J = CAP('JarvisNative'); if (!J) return; try { await J.requestPerms(); await J.start(); } catch (e) {} }
+          function stopJarvisSvc() { const J = CAP('JarvisNative'); if (J) { try { J.stop(); } catch (e) {} } }
+
+          // Same interface as nativeRecognizer, but the microphone lives in an Android foreground service, so it keeps working over YouTube, videos and floating windows.
+          function serviceRecognizer() {
+            const r = { continuous: true, interimResults: true, maxAlternatives: 1, lang: 'en-IN', onstart: null, onend: null, onerror: null, onresult: null, _on: false, _last: '', _wired: false };
+            const J = () => CAP('JarvisNative');
+            const emit = (t, fin) => { const res = [{ transcript: t, confidence: 1 }]; res.isFinal = fin; if (r.onresult) r.onresult({ resultIndex: 0, results: [res] }); };
+            const finish = () => { if (r._last) { const t = r._last; r._last = ''; emit(t, true); } if (r._on) { r._on = false; if (r.onend) r.onend(); } };
+            const wire = () => {
+              if (r._wired) return; r._wired = true;
+              J().addListener('partial', d => { const t = d && d.text; if (t) { r._last = t; emit(t, false); } });
+              J().addListener('final', d => { const t = d && d.text; if (t) r._last = t; });
+              J().addListener('state', d => { if (d && d.text === 'stopped') finish(); });
+              J().addListener('jerror', d => { if (d && d.text === 'not-allowed') { r._on = false; if (r.onerror) r.onerror({ error: 'not-allowed' }); } });
+            };
+            r.start = async () => {
+              if (r._on) return;
+              r._on = true; r._last = '';
+              try { wire(); await J().listen({ lang: r.lang }); if (r.onstart) r.onstart(); }
+              catch (e) { r._on = false; if (r.onerror) r.onerror({ error: String((e && e.message) || e).slice(0, 80) }); if (r.onend) r.onend(); }
+            };
+            r.abort = () => {
+              if (!r._on) return;
+              try { const p = J().stopListen(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+              setTimeout(() => { if (r._on) finish(); }, 900);
+            };
+            return r;
+          }
+
+          // Real alarms/timers/reminders: native local notifications fire even when the app is closed.
+          async function nativeSchedule(t) {
+            const LN = CAP('LocalNotifications'); if (!LN) return;
+            try {
+              let p = await LN.checkPermissions(); if (p.display !== 'granted') p = await LN.requestPermissions(); if (p.display !== 'granted') return;
+              const what = t.kind === 'timer' ? 'Timer done' : t.kind === 'alarm' ? 'Alarm' : 'Reminder';
+              await LN.schedule({ notifications: [{ id: t.nid, title: 'JARVIS', body: what + (t.label ? ': ' + t.label : ''), schedule: { at: new Date(t.at), allowWhileIdle: true } }] });
+            } catch (e) {}
+          }
+          function nativeCancel(list) {
+            const LN = CAP('LocalNotifications'); if (!LN) return;
+            try { const n = (Array.isArray(list) ? list : [list]).filter(x => x && x.nid).map(x => ({ id: x.nid })); if (n.length) LN.cancel({ notifications: n }); } catch (e) {}
+          }
+
+          /* ===================== STORAGE ===================== */
+          const Store = {
+            get(k, d) { try { const v = localStorage.getItem('jarvis.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+            set(k, v) { try { localStorage.setItem('jarvis.' + k, JSON.stringify(v)); } catch (e) { UI.sys('Storage is full or blocked.', 'bad'); } },
+            clearAll() { Object.keys(localStorage).filter(k => k.startsWith('jarvis.')).forEach(k => localStorage.removeItem(k)); }
+          };
+          const DEFAULTS = { proxyUrl: '', proxyToken: '', provider: 'openrouter', baseUrl: BASES.openrouter, apiKey: '', model: MODELS.openrouter, apiMode: 'chat', jsonMode: true, temperature: 0.7, memDepth: 20, orFree: true, orFallbacks: '', orWeb: false, orHeal: true, lang: 'en-IN', wake: true, autoSpeak: true, keepAwake: true, voiceName: '', rate: 1, pitch: 0.8, userName: 'sir' };
+          const S = Object.assign({}, DEFAULTS, Store.get('settings', {}));
+          const saveSettings = () => Store.set('settings', S);
+          const viaProxy = () => Auth.on() || !!(S.proxyUrl && S.proxyToken);
+          const prov = () => viaProxy() ? 'openrouter' : S.provider;
+
+          /* ===================== UI ===================== */
+          let errMsg = '', errT = 0;
+          const UI = {
+            chat: $('#chat'),
+            log: Store.get('chatlog', []),
+            scroll() { this.chat.scrollTop = this.chat.scrollHeight; },
+            remember(r, t) { this.log.push({ r, t }); this.log = this.log.slice(-40); Store.set('chatlog', this.log); },
+            msg(role, text, persist = true) { const d = el('div', 'msg ' + role, text); this.chat.appendChild(d); this.scroll(); if (persist) this.remember(role, text); return d; },
+            sys(text, cls) { const d = el('div', 'msg s' + (cls ? ' ' + cls : ''), text); this.chat.appendChild(d); this.scroll(); return d; },
+            err(m) { errMsg = m; clearTimeout(errT); errT = setTimeout(() => { errMsg = ''; refresh(); }, 6000); this.sys('Warning: ' + m, 'bad'); refresh(); },
+            link(label, href, newTab) { const a = el('a', 'lnk', label); a.href = href; if (newTab) { a.target = '_blank'; a.rel = 'noopener'; } this.chat.appendChild(a); this.scroll(); },
+            button(label, fn) { const b = el('button', 'lnk', label); b.onclick = () => { b.remove(); fn(); }; this.chat.appendChild(b); this.scroll(); },
+            image(dataUrl, name) {
+              const d = el('div', 'msg s'); const i = el('img'); i.src = dataUrl; d.appendChild(i);
+              const a = el('a', null, 'Save photo'); a.href = dataUrl; a.download = name || ('jarvis-' + Date.now() + '.jpg'); a.style.color = 'var(--c)'; d.appendChild(a);
+              this.chat.appendChild(d); this.scroll();
+            },
+            live(t, final = true) { const l = $('#live'); l.textContent = t; l.classList.toggle('interim', !final); clearTimeout(this._lt); if (final) this._lt = setTimeout(() => { l.textContent = ''; }, 4500); },
+            open(name) { document.querySelectorAll('.sheet').forEach(s => s.classList.remove('on')); const s = $('#sheet-' + name); if (!s) return false; s.classList.add('on'); if (name === 'perms') Perms.render(); if (name === 'notes') Lists.render(); if (name === 'settings') Settings.fill(); if (name === 'brain') BrainUI.render(); return true; },
+            closeAll() { document.querySelectorAll('.sheet').forEach(s => s.classList.remove('on')); }
+          };
+
+          function refresh() {
+            let st = 'standby', label = 'STANDBY';
+            if (errMsg) { st = 'error'; label = 'ERROR: ' + errMsg.slice(0, 60).toUpperCase(); }
+            else if (Voice.speaking) { st = 'speaking'; label = 'SPEAKING'; }
+            else if (Brain.busy) { st = 'thinking'; label = 'THINKING'; }
+            else if (Voice.want) {
+              st = 'listening';
+              label = Voice.activeNow() ? 'LISTENING - SPEAK NOW' : (S.wake ? 'LISTENING FOR "JARVIS"' : 'LISTENING');
+            }
+            document.body.dataset.state = st;
+            document.body.dataset.mic = Voice.want ? '1' : '0';
+            const s = $('#status'); s.textContent = label; s.className = st === 'error' ? 'err' : '';
+          }
+
+          /* ===================== VOICE ===================== */
+          const WAKE = /(jarvis|jarwis|jarvish|travis|जार्विस|जारविस|जर्विस|जरविस|जार्विश|जारविश)/i;
+          const yesNo = t => {
+            if (/\b(no|nope|cancel|stop|don'?t|abort|negative|nahi|nahin)\b|नहीं|मत|रुको|रद्द/i.test(t)) return false;
+            if (/\b(yes|yeah|yep|sure|confirm|proceed|go ahead|do it|affirmative|okay|ok|haan|ha|kar do)\b|हाँ|हां|जी|कर दो|करो|ठीक है/i.test(t)) return true;
+            return null;
+          };
+          const hasDeva = t => /[\u0900-\u097F]/.test(t);
+          function splitText(t) {
+            const parts = t.match(/[^.!?\u0964\n]+[.!?\u0964]*\s*/g) || [t]; const out = []; let cur = '';
+            for (const p of parts) { if ((cur + p).length > 180 && cur) { out.push(cur); cur = p; } else cur += p; }
+            if (cur.trim()) out.push(cur); return out;
+          }
+
+          const Voice = {
+            rec: null, want: false, running: false, q: 0, epoch: 0, activeUntil: 0, failures: 0,
+            supported: NATIVE || !!(window.SpeechRecognition || window.webkitSpeechRecognition),
+            get speaking() { return this.q > 0; },
+            activeNow() { return Date.now() < this.activeUntil; },
+            async cloudSay(c) {
+              try {
+                const r = await fetch(Auth.base() + '/api/tts', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + await Auth.token() }, body: JSON.stringify({ text: c }) });
+                if (!r.ok) { if (r.status === 501) this._cloudBad = true; return false; }
+                const url = URL.createObjectURL(await r.blob());
+                await new Promise((res, rej) => { const a = new Audio(url); this._audio = a; this._audioDone = res; a.onended = res; a.onerror = () => rej(new Error('audio')); a.play().catch(rej); });
+                URL.revokeObjectURL(url); return true;
+              } catch (e) { return false; }
+            },
+
+            init() {
+              if (!this.supported) return;
+              const r = this.rec = NATIVE ? (CAP('JarvisNative') ? serviceRecognizer() : nativeRecognizer()) : new (window.SpeechRecognition || window.webkitSpeechRecognition)();
+              r.continuous = true; r.interimResults = true; r.maxAlternatives = 1; r.lang = S.lang;
+              if (NATIVE && CAP('JarvisNative')) { try { const J = CAP('JarvisNative'); J.addListener('orbtap', () => Voice.activate()); let lastRing = 0; J.addListener('callstate', d => { const p = String((d && d.text) || '').split('|'); if (p[0] === 'ringing' && Date.now() - lastRing > 5000) { lastRing = Date.now(); const who = p[1] || 'an unknown number'; UI.sys('Incoming call: ' + who); Voice.activeUntil = Date.now() + 20000; Voice.speak('Incoming call from ' + who + '. Say answer, or decline.'); } }); } catch (e) {} }
+              r.onstart = () => { this.running = true; this.failures = 0; refresh(); };
+              r.onend = () => { this.running = false; refresh(); if (this.want && !this.speaking) setTimeout(() => this.kick(), 300); };
+              r.onerror = e => {
+                if (e.error === 'no-speech' || e.error === 'aborted') return;
+                if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+                  this.want = false; Wake.off(); UI.err('Microphone blocked. Allow it in Permissions (needs HTTPS).'); return;
+                }
+                this.failures++;
+                if (e.error === 'network') UI.err('Speech service unreachable. Check your connection.');
+                else UI.err('Voice error: ' + e.error);
+                if (this.failures > 6) { this.want = false; UI.err('Too many voice errors. Listening stopped.'); }
+              };
+              r.onresult = e => {
+                let interim = '';
+                for (let i = e.resultIndex; i < e.results.length; i++) {
+                  const res = e.results[i], t = res[0].transcript;
+                  if (res.isFinal) { UI.live(t, true); this.onFinal(t.trim()); } else interim += t;
+                }
+                if (interim) UI.live(interim, false);
+              };
+            },
+            kick() { if (!this.want || this.running || this.speaking || !this.rec) return; try { this.rec.lang = S.lang; this.rec.start(); } catch (e) {} },
+            async toggle() {
+              if (!this.supported) return UI.err('Speech recognition is not supported in this browser. Use Chrome.');
+              if (!isSecureContext) return UI.err('Voice needs HTTPS. Host the file first.');
+              this.want = !this.want;
+              if (this.want) { startJarvisSvc(); if (S.keepAwake) { Wake.wanted = true; Wake.on(); } this.kick(); beep(1); buzz(25); }
+              else { stopJarvisSvc(); Wake.wanted = false; Wake.off(); try { this.rec.abort(); } catch (e) {} }
+              refresh();
+            },
+            activate() {
+              // Tap on the orb: next utterance is a command, no wake word needed.
+              if (!this.supported) return;
+              if (!this.want) this.toggle();
+              this.activeUntil = Date.now() + 10000; beep(1); buzz(30); UI.live('Yes, ' + S.userName + '?'); refresh(); setTimeout(refresh, 10100); this.kick();
+            },
+            setLang(l) {
+              S.lang = l; saveSettings(); $('#btnLang').textContent = l.startsWith('hi') ? 'HI' : 'EN';
+              if (this.rec) { this.rec.lang = l; if (this.running) { try { this.rec.abort(); } catch (e) {} } }
+              const sel = document.querySelector('select[data-k="lang"]'); if (sel) sel.value = l;
+            },
+            onFinal(text) {
+              if (!text) return;
+              const low = text.toLowerCase();
+              if (Confirm.pending) { const v = yesNo(low); if (v !== null) Confirm.finish(v); return; }
+              if (Brain.busy && /^(stop|cancel|never ?mind|ruko)\b|^रुको/i.test(low)) { Brain.cancel(); UI.sys('Cancelled.'); return; }
+              const m = WAKE.exec(text);
+              const active = this.activeNow();
+              let cmd = text;
+              if (m) {
+                cmd = text.slice(m.index + m[0].length).replace(/^[\s,.:;!?\-]+/, '');
+                if (!cmd && m.index > 3) cmd = text.slice(0, m.index).trim();
+              } else if (S.wake && !active) { UI.live(text + '   (say "Jarvis" first)', false); return; }
+              this.activeUntil = 0;
+              if (!cmd) { this.activeUntil = Date.now() + 10000; beep(1); buzz(30); UI.live('Yes, ' + S.userName + '?'); refresh(); setTimeout(refresh, 10100); return; }
+              submit(cmd);
+            },
+
+            pickVoice(lang) {
+              const vs = speechSynthesis.getVoices(); if (!vs.length) return null;
+              if (S.voiceName) { const v = vs.find(v => v.name === S.voiceName); if (v) return v; }
+              const base = lang.slice(0, 2).toLowerCase();
+              let best = null, bs = -99;
+              for (const v of vs) {
+                if (!v.lang.toLowerCase().startsWith(base)) continue;
+                const n = v.name.toLowerCase(); let sc = 0;
+                if (v.lang.toLowerCase().replace('_', '-') === lang.toLowerCase()) sc += 3;
+                if (/\bmale\b/.test(n) && !/female/.test(n)) sc += 4;
+                if (/daniel|david|george|arthur|rishi|ravi|hemant|james|mark|guy|fred|alex|uk english male|oliver/.test(n)) sc += 3;
+                if (/female|woman|zira|samantha|susan|hazel|heera|kalpana|priya|neerja|siri/.test(n)) sc -= 5;
+                if (sc > bs) { bs = sc; best = v; }
+              }
+              return best;
+            },
+            async speak(text) {
+              if (!text || !S.autoSpeak || !('speechSynthesis' in window)) return;
+              const ep = this.epoch; this.q++;
+              try { if (this.rec && this.running) this.rec.abort(); } catch (e) {}
+              refresh();
+              try {
+                for (const c of splitText(text)) {
+                  if (ep !== this.epoch) break;
+                  if (Auth.cfg.tts && Auth.user && !this._cloudBad && await this.cloudSay(c)) continue;
+                  if (ep !== this.epoch) break;
+                  await new Promise(res => {
+                    const u = new SpeechSynthesisUtterance(c);
+                    const lang = hasDeva(c) ? 'hi-IN' : (S.lang.startsWith('hi') ? 'en-IN' : S.lang);
+                    const v = this.pickVoice(lang); if (v) u.voice = v;
+                    u.lang = v ? v.lang : lang; u.rate = S.rate; u.pitch = S.pitch;
+                    const wd = setTimeout(res, 12000 + c.length * 90);
+                    u.onend = u.onerror = () => { clearTimeout(wd); res(); };
+                    speechSynthesis.speak(u);
+                  });
+                }
+              } finally {
+                this.q = Math.max(0, this.q - 1); refresh();
+                if (this.q === 0) setTimeout(() => this.kick(), 500);
+              }
+            },
+            cancelSpeech() { this.epoch++; try { speechSynthesis.cancel(); } catch (e) {} try { if (this._audio) { this._audio.pause(); if (this._audioDone) this._audioDone(); } } catch (e) {} }
+          };
+
+          /* ===================== CONFIRMATION ===================== */
+          const Confirm = {
+            pending: null,
+            ask(label) {
+              return new Promise(res => {
+                this.finish(false, true);
+                $('#cfText').textContent = label; $('#confirm').classList.add('on'); buzz(40);
+                const to = setTimeout(() => this.finish(false), 60000);
+                this.pending = { res, to };
+                Voice.speak(Voice.want ? 'Awaiting confirmation. Say yes, or tap confirm.' : 'Tap confirm to proceed, ' + S.userName + '.');
+              });
+            },
+            finish(v, silent) {
+              const p = this.pending; $('#confirm').classList.remove('on');
+              if (!p) return; this.pending = null; clearTimeout(p.to); p.res(!!v);
+              if (!silent && !v) UI.sys('Cancelled.');
+            }
+          };
+
+          /* ===================== BRAIN ===================== */
+          function partialSay(raw) {
+            const m = raw.match(/"say"\s*:\s*"((?:[^"\\]|\\.)*)/); if (!m) return '';
+            let s = m[1]; if (s.endsWith('\\')) s = s.slice(0, -1);
+            try { return JSON.parse('"' + s + '"'); } catch (e) { return s; }
+          }
+          function parseReply(raw) {
+            const t = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
+            const a = t.indexOf('{'), b = t.lastIndexOf('}');
+            if (a >= 0 && b > a) {
+              try {
+                const j = JSON.parse(t.slice(a, b + 1));
+                return { say: String(j.say || ''), actions: Array.isArray(j.actions) ? j.actions : [], raw: t.slice(a, b + 1) };
+              } catch (e) {}
+            }
+            const s = raw.trim(); return { say: s, actions: [], raw: JSON.stringify({ say: s, actions: [] }) };
+          }
+          async function readSSE(resp, onData) {
+            const rd = resp.body.getReader(), dec = new TextDecoder(); let buf = '';
+            for (;;) {
+              const { done, value } = await rd.read(); if (done) break;
+              buf += dec.decode(value, { stream: true });
+              let i;
+              while ((i = buf.indexOf('\n')) >= 0) {
+                const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+                if (!line.startsWith('data:')) continue;
+                const d = line.slice(5).trim(); if (!d || d === '[DONE]') continue;
+                let j; try { j = JSON.parse(d); } catch (e) { continue; }
+                onData(j);
+              }
+            }
+          }
+
+          const Mind = {
+            facts() { return Store.get('facts', []); },
+            contacts() { return Store.get('contacts', []); },
+            addFact(t, tag) {
+              t = String(t || '').trim().slice(0, 240); if (!t) throw new Error('Nothing to remember');
+              const f = this.facts(); if (f.some(x => x.t.toLowerCase() === t.toLowerCase())) return false;
+              f.push({ t, tag: tag || '', ts: Date.now() }); Store.set('facts', f.slice(-300)); updateTicker(); return true;
+            },
+            addContact(name, number) {
+              name = String(name || '').trim().slice(0, 60); const num = cleanNum(number); if (!name) throw new Error('Name needed');
+              const c = this.contacts().filter(x => x.name.toLowerCase() !== name.toLowerCase()); c.push({ name, number: num }); Store.set('contacts', c); updateTicker();
+            },
+            prompt() {
+              const f = this.facts().slice(-
